@@ -1,6 +1,6 @@
 [package]
 name = "sintaxer"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Deterministic, indexed SINTAX-style amplicon taxonomy classification"
@@ -17,7 +17,7 @@ needletail = { version = "0.7.3", default-features = false, features = ["flate2"
 tempfile = "3"
 
 [lints.rust]
-# the only unsafe code is the two mmap calls
+# unsafe code: the two mmap calls, and the feature-gated SIMD kernels in src/simd.rs
 unsafe_code = "deny"
 
 [profile.release]

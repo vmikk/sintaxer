@@ -1,9 +1,12 @@
 use crate::{K, WORDS};
 
-/// Uppercase, convert RNA to DNA, and turn any other byte into `N`.
+/// Uppercase, map RNA to DNA, and reduce anything else to an ambiguity.
 ///
-/// Non-ACGT bytes just break the k-mer window. Unknown bytes are counted
-/// so the caller can report them instead of failing the build.
+/// Only ACGT carries information here: every other byte breaks the k-mer
+/// window, and which byte it was makes no difference to that. Aborting on an
+/// unexpected one would mean a single stray character in a multi-million
+/// record database costs the whole build, which is not a trade worth making --
+/// so unknown bytes are folded to `N` and counted for the caller to report.
 pub fn normalize(sequence: &[u8]) -> (Vec<u8>, usize) {
     let mut unknown = 0;
     let out = sequence
@@ -21,8 +24,8 @@ pub fn normalize(sequence: &[u8]) -> (Vec<u8>, usize) {
     (out, unknown)
 }
 
-/// Distinct two-bit-encoded words, ascending; ambiguous bases reset the window.
-/// The ascending order matters for reproducible sampling.
+/// Rolling, collision-free two-bit words; ambiguous bases reset the window.
+/// The ascending order is part of algorithm version 1's sampling contract.
 pub fn unique_words(sequence: &[u8]) -> Vec<u16> {
     let mut seen = [0u64; WORDS / 64];
     let (mut word, mut run) = (0u16, 0usize);

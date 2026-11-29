@@ -13,7 +13,9 @@ pub fn parse(header: &str) -> Result<Lineage> {
     let mut lineage: Lineage = Default::default();
     let mut previous = None;
     for item in tax.split(',') {
-        // Skip empty fields from trailing or doubled commas.
+        // A trailing or doubled comma is an empty field. Real databases have
+        // them -- five records in EUKARYOME ITS v2.1, out of 1.88 million --
+        // and rejecting the file over one costs a ten-minute index build.
         if item.is_empty() {
             continue;
         }
@@ -36,7 +38,9 @@ pub fn parse(header: &str) -> Result<Lineage> {
             !name.chars().any(char::is_control),
             "invalid taxon name {name:?}"
         );
-        // `c:` means the class is unknown; treat it as a missing rank, not an error.
+        // `c:` states that the class is unknown, which is exactly the missing
+        // rank this format already represents. It is an annotation, not an
+        // error: the lineage may still continue to an annotated lower rank.
         if rank < 7 && !name.trim().is_empty() {
             lineage[rank] = Some(name.to_owned());
         }
@@ -71,8 +75,9 @@ impl Default for TreeBuilder {
     }
 }
 impl TreeBuilder {
-    /// Rebuild from an already-interned node list (as cached by the curation survey).
-    /// The name lookup is left empty, so a restored tree must not be inserted into.
+    /// Rebuild from an already-interned node list, as the curation survey cache
+    /// stores it. The name lookup is left empty: a restored tree is finished,
+    /// and inserting into it would mint duplicate nodes rather than reuse them.
     pub fn restore(nodes: Vec<Node>) -> Self {
         Self {
             nodes,

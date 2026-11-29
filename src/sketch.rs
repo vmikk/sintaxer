@@ -1,16 +1,27 @@
-//! Bottom-k MinHash over the 16-bit word universe, used only for curation.
-//! With `K = 8` a permutation of `u16` gives a collision-free min-hash.
-//! Changes here affect which references curation keeps, never scoring.
+//! Bottom-k MinHash over the 16-bit word universe, for curation only.
+//!
+//! Selection compares references by k-mer content, and the word universe here
+//! is exactly 65,536 values wide (`K = 8`). A bijective permutation of `u16`
+//! therefore gives a genuine, *collision-free* min-hash: two distinct words can
+//! never share a hash, so the usual "hash collisions bias the estimate" caveat
+//! does not apply.
+//!
+//! This module is not part of the classification contract. Changing it changes
+//! which references a curated database keeps, never how a query is scored, so
+//! it carries its own version rather than moving `ALGORITHM_VERSION`.
 
-/// Selection contract version. Independent of `ALGORITHM_VERSION`, since
-/// curation changes the database, never the classifier.
+/// Selection contract version. Independent of `ALGORITHM_VERSION`: curation
+/// changes the database, never the classifier.
 pub const CURATION_VERSION: u32 = 1;
 
 /// Values per LSH band. Four `u16` fill a `u64` key exactly.
 pub const BAND: usize = 4;
 
-/// A bijection on `u16`. Every step (xor-shift, odd multiply) is invertible
-/// mod 2^16, so the bottom-k sample is uniform.
+/// A bijection on `u16`.
+///
+/// Each step is invertible mod 2^16 -- xor-shift-right is its own inverse
+/// family, and an odd multiplier is a unit -- so the composition is a
+/// permutation, which is what makes the bottom-k sample uniform.
 pub fn permute(word: u16) -> u16 {
     let mut x = word;
     x ^= x >> 8;
@@ -41,8 +52,16 @@ impl<const S: usize> Sketch<S> {
     pub fn values(&self) -> &[u16] {
         &self.values[..self.len as usize]
     }
-    /// Rebuild from [`Sketch::values`] output, for the survey cache. The tail is
-    /// padded with `u16::MAX` like [`sketch`] does, and excess input is truncated.
+    /// A `u64` LSH key over band `band`, or `None` past the end of the sketch.
+    /// Equal keys mean `BAND` consecutive min-hashes agree, which is the
+    /// standard amplified estimator for "these two are close".
+    /// Rebuild from the values [`Sketch::values`] returned, for the curation
+    /// survey cache.
+    ///
+    /// The unused tail is `u16::MAX`, exactly as [`sketch`] leaves it, so a
+    /// restored sketch compares equal to the one it was serialized from. Longer
+    /// input than `S` is truncated rather than trusted: a corrupt cache must not
+    /// be able to produce a sketch claiming more values than it holds.
     pub fn restore(values: &[u16]) -> Self {
         let mut out = [u16::MAX; S];
         let len = values.len().min(S);
@@ -68,6 +87,9 @@ impl<const S: usize> Sketch<S> {
 
 /// Bottom-`S` sketch of an ascending, distinct word list (as produced by
 /// [`crate::sequence::unique_words`]).
+///
+/// Linear scan with an insertion into a sorted window: `S` is small and the
+/// input is a few hundred words, so this beats sorting the whole permuted set.
 pub fn sketch<const S: usize>(words: &[u16]) -> Sketch<S> {
     let mut out = Sketch::<S>::default();
     let mut len = 0usize;
@@ -88,8 +110,11 @@ pub fn sketch<const S: usize>(words: &[u16]) -> Sketch<S> {
     out
 }
 
-/// Bottom-k Jaccard estimate: the fraction of the `S` smallest values of the
-/// union that appear in both sketches.
+/// Bottom-k Jaccard estimate.
+///
+/// Merge both sketches, take the `S` smallest distinct values -- that set is a
+/// uniform sample of the union -- and report the fraction of it present in
+/// both. One linear pass, no allocation.
 pub fn jaccard<const S: usize>(a: &Sketch<S>, b: &Sketch<S>) -> f32 {
     let (x, y) = (a.values(), b.values());
     let (mut i, mut j) = (0usize, 0usize);

@@ -5,7 +5,7 @@ use sintaxer::{
     classify::{self, Config, Strand, Timings},
     curate,
     index::{self, Index, Locator},
-    input, protax, taxonomy, weight,
+    input, protax, rank, taxonomy, weight,
 };
 use std::{
     io::{self, BufWriter, Write},
@@ -25,7 +25,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Build an immutable index from tax=-annotated FASTA.
+    /// Build an immutable index from tax= annotated FASTA.
     Index {
         reference: PathBuf,
         #[arg(short, long)]
@@ -47,59 +47,92 @@ enum Command {
         cutoff: f64,
         #[arg(long, value_enum, default_value_t = Strand::Plus)]
         strand: Strand,
-        /// Score every reference in every replicate, as published SINTAX does (slower).
+        /// Score every reference in every replicate, as published SINTAX does.
+        /// Much slower; this is the reference the fast path is checked against.
         #[arg(long)]
         exact: bool,
-        /// References carried into the replicates; larger is safer and slower.
-        /// Small databases (under about four times this) skip ranking entirely.
+        /// References carried into the replicates. Larger is safer and slower.
+        /// Databases smaller than roughly four times this skip the ranking
+        /// entirely, because there is nothing worth pruning.
         #[arg(long, default_value_t = 2048)]
         candidates: usize,
-        /// Escalate to the exact path when the expected number of replicates a pruned
-        /// reference could have tied exceeds this (0 disables). Escalates often on divergent queries.
+        /// Opt-in conservative mode: escalate to the exact path whenever the
+        /// expected number of replicates a pruned reference could have tied
+        /// exceeds this. Zero disables it. Be aware it barely discriminates --
+        /// on divergent queries it escalates nearly always.
         #[arg(long, default_value_t = 0.0)]
         risk: f64,
-        /// Per-word scoring weights, down-weighting words common across the database.
-        /// `off` is the published algorithm.
+        /// Per-word scoring weights. `off` is the published algorithm.
+        ///
+        /// A word present in nearly every reference carries no taxonomic
+        /// information but scores the same as a diagnostic one. These sources
+        /// weigh each matched word by how rare it is.
         #[arg(long, value_enum, default_value_t = weight::Source::Off)]
         weights: weight::Source,
-        /// Percentage of the database's words treated as informative. Ignored when --weights is off.
+        /// Percentage of the words occurring in the database treated as
+        /// informative. Ignored when --weights is off.
         #[arg(long, default_value_t = weight::DEFAULT_SHARE)]
         weight_share: u8,
-        /// Denominator for per-rank confidence: `raw` counts all replicates (published
-        /// SINTAX); `adjusted` counts only replicates annotated at that rank.
+        /// What a per-rank confidence is a fraction of.
+        ///
+        /// A reference annotated no deeper than family says nothing about
+        /// genus. `raw` still counts it against every genus, which is the
+        /// published denominator and the conservative one. `adjusted` divides
+        /// by the replicates that could speak to the rank instead.
         #[arg(long, value_enum, default_value_t = classify::Support::Raw)]
         support: classify::Support,
-        /// Minimum share of replicates informative at a rank before `--support adjusted`
-        /// renormalizes it; below this raw support is kept.
+        /// Share of the replicates that must be able to speak to a rank before
+        /// `--support adjusted` renormalizes it. Below this the rank keeps its
+        /// raw support. Ignored when `--support` is `raw`.
         #[arg(long, default_value_t = 0.5)]
         min_informative: f64,
-        /// Append a fifth column with the replicates carrying a name at each rank.
+        /// Append a fifth column: replicates carrying a name at each rank.
+        /// Four-column output is unchanged without this.
         #[arg(long)]
         emit_informative: bool,
-        /// Decision rule turning scored references into a lineage: `sintax` is the
-        /// published plurality vote; `protax` is a per-rank multinomial logistic with a
-        /// novel-taxon outcome (needs coefficients fitted for this database).
+        /// Decision rule turning scored references into a lineage.
+        ///
+        /// `sintax` is the published one: a per-rank plurality vote over the
+        /// replicate winners, reported as the share that agreed. `protax`
+        /// replaces it with a per-rank multinomial logistic over sibling taxa
+        /// that carries an explicit novel-taxon outcome, so the confidence is
+        /// a probability and there is somewhere for the mass to go when the
+        /// query belongs to nothing in the database. It needs coefficients
+        /// fitted against this database; see docs/PROTAX.md.
         #[arg(long, value_enum, default_value_t = classify::Scorer::Sintax)]
         scorer: classify::Scorer,
-        /// Coefficients for `--scorer protax`, fitted against this database. Required by that scorer.
+        /// Coefficients for `--scorer protax`, as written by
+        /// `taxxi/fit_protax.py`. Required by that scorer and rejected without
+        /// it, because a fit made against a different database is not a
+        /// calibration.
         #[arg(long)]
         protax_params: Option<PathBuf>,
-        /// Smallest cumulative probability to descend below with `--scorer protax`
-        /// (PROTAX's `prob_th`); bounds work, not calls.
+        /// Smallest cumulative probability worth descending below under
+        /// `--scorer protax`. PROTAX's `prob_th`; it bounds work, not calls.
         #[arg(long, default_value_t = 0.001)]
         floor: f64,
-        /// Hide part of the database from each query using its own `tax=` annotation:
-        /// `self` hides the query's record and duplicates, a rank code (e.g. `g`, `f`)
-        /// hides that whole clade. For training and validation only.
+        /// Hide part of the database from every query, using the query's own
+        /// `tax=` annotation.
+        ///
+        /// `self` hides the query's own record and its duplicates; a rank code
+        /// hides that whole clade, so `g` makes the query's genus novel and
+        /// `f` makes its whole family novel. This is PROTAX's per-query
+        /// `seq_dont_use`: it turns one pass over the production index into
+        /// leave-one-clade-out cross-validation, with no second index to build
+        /// and no change in database size. Training and validation only.
         #[arg(long, value_enum)]
         holdout: Option<classify::Holdout>,
-        /// Write PROTAX design-matrix rows instead of calls. Requires `--holdout`.
+        /// Write design-matrix rows for `taxxi/fit_protax.py` instead of
+        /// calls. Requires `--holdout`; see docs/PROTAX.md.
         #[arg(long)]
         emit_features: bool,
         /// Print summed worker-stage timings and first-result latency to stderr.
         #[arg(long)]
         profile: bool,
-        /// Candidate scoring method (same output either way); for benchmarking.
+        /// How the candidate path scores its candidates: decode their
+        /// sequences, or read the index rows in place. Output is identical
+        /// either way; `auto` picks the cheaper per query. A development and
+        /// benchmarking switch, hence hidden.
         #[arg(long, value_enum, default_value_t = classify::Projection::Auto, hide = true)]
         projection: classify::Projection,
     },
@@ -120,16 +153,17 @@ enum Command {
         select: curate::Selector,
         #[arg(long, default_value_t = 1)]
         seed: u64,
-        /// Representatives to keep per distinct stored lineage. Lower is faster
-        /// and less sensitive.
+        /// Representatives to keep per distinct stored lineage. Lower is
+        /// faster and less sensitive; see docs/CURATION.md for the measured
+        /// trade-off on EUKARYOME ITS.
         #[arg(long, default_value_t = 1000)]
         cap: usize,
-        /// Soft length threshold: flags a reference as a saturation hazard and
-        /// sorts it last among candidates, but never drops it.
+        /// Soft length threshold. Flags a reference as a saturation hazard and
+        /// sorts it last among candidates; never drops it.
         #[arg(long, default_value_t = 2000)]
         demote_length: usize,
-        /// Hard length ceiling. Off by default, since on an untrimmed database it
-        /// can delete whole genera.
+        /// Hard length ceiling. Off by default: on an untrimmed database a
+        /// ceiling deletes whole genera.
         #[arg(long)]
         max_length: Option<usize>,
         #[arg(long, default_value_t = 0.10)]
@@ -139,28 +173,36 @@ enum Command {
         /// Sketch distance past which candidates count as equally diverse.
         #[arg(long, default_value_t = curate::DIVERSITY_CEILING)]
         ceiling: f32,
-        /// LSH bands consulted by `--select cover`, 1..=8. More bands means a looser
-        /// radius and more compression (see `curate::BANDS`).
+        /// LSH bands `--select cover` consults, 1..=8. More bands means a
+        /// looser radius and so more compression; see the docs on
+        /// `curate::BANDS` for the implied Jaccard.
         #[arg(long, default_value_t = 4)]
         cover_bands: usize,
         /// Caps for records with neither family nor genus, as
-        /// covered,orphan-order,unplaced. Capped rather than dropped to guard against over-classification.
+        /// covered,orphan-order,unplaced. These guard against
+        /// over-classification, so they are capped rather than dropped.
         #[arg(long, default_value = "50,50,50", value_delimiter = ',')]
         shallow_cap: Vec<usize>,
-        /// Also cap covered shallow groups relative to their annotated siblings.
+        /// Cap covered shallow groups relative to their annotated siblings too.
         #[arg(long, default_value_t = 0.10)]
         shallow_ratio: f64,
-        /// Drop every under-annotated record. For validation only, not production use.
+        /// Validation arm: drop every under-annotated record. This measures
+        /// what the over-classification guards are worth; it is not a
+        /// production setting.
         #[arg(long)]
         drop_shallow: bool,
-        /// Drop organellar and spike-in decoys. For validation only.
+        /// Validation arm: drop organellar and spike-in decoys.
         #[arg(long)]
         drop_organellar: bool,
-        /// Write every label longer than --demote-length here, as a trimming worklist.
+        /// Write every label past --demote-length here, as a worklist for a
+        /// trimming pipeline.
         #[arg(long)]
         oversize_list: Option<PathBuf>,
-        /// Cache the survey pass here: written if absent, reused if present. Valid for
-        /// any policy, so sweeps parse the database only once.
+        /// Reuse pass 1 across runs. Written if absent, read if present.
+        ///
+        /// The survey is measurements, not decisions, so one serves any policy.
+        /// A sweep over caps or selectors pays for parsing the database once
+        /// instead of once per arm.
         #[arg(long)]
         survey_cache: Option<PathBuf>,
     },
@@ -175,6 +217,40 @@ fn default_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
 }
 
+/// Logical CPUs per physical core, from Linux's CPU topology: `0,4` or `0-1`
+/// both read as two. One where the topology cannot be read.
+fn threads_per_core() -> usize {
+    std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list")
+        .ok()
+        .map(|list| {
+            list.trim()
+                .split(',')
+                .map(|part| match part.split_once('-') {
+                    Some((low, high)) => match (low.parse::<usize>(), high.parse::<usize>()) {
+                        (Ok(low), Ok(high)) if high >= low => high - low + 1,
+                        _ => 1,
+                    },
+                    None => 1,
+                })
+                .sum::<usize>()
+        })
+        .filter(|&n| n > 0)
+        .unwrap_or(1)
+}
+
+/// Gather every blocked posting while each worker can have a physical core to
+/// itself, and only the short blocks once SMT siblings must share one; see
+/// [`rank::Staging`]. Output is identical either way, so a wrong guess about
+/// the machine costs time, never a call.
+fn staging_for(threads: usize) -> rank::Staging {
+    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if threads <= (logical / threads_per_core()).max(1) {
+        rank::Staging::All
+    } else {
+        rank::Staging::Short
+    }
+}
+
 struct Record {
     label: String,
     sequence: Vec<u8>,
@@ -186,8 +262,9 @@ struct BatchResult {
     escalated: usize,
     /// Queries whose reverse strand `--strand both` could skip.
     skipped: usize,
-    /// Queries with a rank where the unnamed bloc matched or beat the best named
-    /// taxon; the ranks `--support adjusted` acts on.
+    /// Queries with at least one rank where the unnamed bloc matched or beat
+    /// the best named taxon. Those are the ranks the pre-abstention vote gave
+    /// away, and the ones `--support adjusted` acts on.
     contested: usize,
     timings: Timings,
 }
@@ -243,8 +320,8 @@ fn process(
         }
         return Ok(result);
     }
-    // Queries are classified `group` at a time so their rank sweeps share one pass
-    // over the index; output order is unchanged.
+    // Queries are classified `group` at a time so that their rank sweeps can
+    // share one pass over the index; output order is unchanged.
     for records in batch.chunks(group.max(1)) {
         let mut hides = Vec::with_capacity(records.len());
         for record in records {
@@ -288,8 +365,9 @@ fn run_classify(
     let wall = Instant::now();
     let index = Index::open(db)?;
     let weights = weight::Table::build(&index, config.weights, config.weight_share)?;
-    // Mapping a query's own annotation to index nodes needs a downward map, built
-    // only when a training flag asks for it.
+    // Resolving a query's own annotation back to index nodes needs a downward
+    // map the format does not carry, so it is built here and only when a
+    // training flag asks for it.
     let locator =
         (config.holdout.is_some() || config.emit_features).then(|| Locator::build(&index));
     let params = match &protax_params {
@@ -303,10 +381,11 @@ fn run_classify(
         }
     };
     let open_time = wall.elapsed();
-    // Queries per shared rank sweep.
+    // Queries per shared rank sweep (docs/RANK_round3.md §E).
     let group = classify::BATCH;
+    let staging = staging_for(threads);
     let mut reader = input::reader(reads)?;
-    // File outputs are written atomically; a failure leaves any old output intact.
+    // File outputs are transactional. A parse/worker failure preserves an old output.
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -354,6 +433,7 @@ fn run_classify(
                     .name(format!("sintaxer-{worker}"))
                     .spawn_scoped(scope, move || {
                         let mut workspace = Workspace::default();
+                        workspace.set_staging(staging);
                         while let Ok(batch) = rx.recv() {
                             if result_tx
                                 .send(process(
@@ -476,8 +556,9 @@ fn run_classify(
             totals.rank.as_secs_f64(),
             totals.taxonomy.as_secs_f64()
         );
-        // Report escalations: when candidate restriction fails, it silently escalates
-        // every query and loses the speedup.
+        // The failure mode of candidate restriction is not a wrong answer, it
+        // is silently escalating every query and losing the speedup with no
+        // other symptom. Make it visible.
         eprintln!(
             "escalated_queries={escalated} escalated_pct={:.3}",
             if total_reads > 0 {
@@ -486,10 +567,12 @@ fn run_classify(
                 0.0
             }
         );
-        // Mean candidate-set size (ties can push it past `--candidates`), and how often
-        // `--strand both` could skip the reverse strand.
+        // Projection and the replicates scale with the candidate set, which
+        // ties at the threshold can carry well past `--candidates`; and under
+        // `--strand both`, how often the reverse strand was provably not
+        // worth scoring.
         eprintln!(
-            "candidates_mean={:.1} reverse_skipped_queries={skipped} reverse_skipped_pct={:.3}",
+            "candidates_mean={:.1} reverse_skipped_queries={skipped} reverse_skipped_pct={:.3} blocked_staging={}",
             if totals.candidate_strands > 0 {
                 totals.candidates as f64 / totals.candidate_strands as f64
             } else {
@@ -499,10 +582,16 @@ fn run_classify(
                 100.0 * skipped as f64 / total_reads as f64
             } else {
                 0.0
+            },
+            match staging {
+                rank::Staging::All => "all",
+                rank::Staging::Short => "short",
             }
         );
         // How often unannotated references held a rank against the best named
-        // candidate (`--emit-informative` gives per-query detail).
+        // candidate. These are the calls the pre-abstention vote discarded
+        // silently, and the population `--support adjusted` reweighs.
+        // `--emit-informative` gives the per-query detail behind this number.
         eprintln!(
             "abstention_contested_queries={contested} abstention_contested_pct={:.3}",
             if total_reads > 0 {
@@ -511,8 +600,9 @@ fn run_classify(
                 0.0
             }
         );
-        // Report the weights that reached the kernel. A single-tier table only scales
-        // scores by a constant and cannot change any call.
+        // Which weights actually reached the kernel. A table that is all one
+        // tier scales every score by a constant and cannot change a single
+        // call, which looks exactly like the flag not being wired up.
         let (plain, informative) = weights.tiers();
         eprintln!(
             "classifier={} weights={} weights_blake3={} words_informative={informative} words_plain={plain}",
@@ -524,9 +614,11 @@ fn run_classify(
     Ok(())
 }
 
-/// `annotated=d:..,k:..,...`: references carrying a name at each stored rank.
+/// `annotated=d:..,k:..,...` -- references carrying a name at each stored rank.
 ///
-/// A near-zero genus count usually means the FASTA's rank separator is not `,`.
+/// Printed after every build and by `inspect` because a reference FASTA whose
+/// rank separator is not `,` still indexes successfully, just with one rank per
+/// record. A near-zero genus count here is that failure, made loud.
 fn census_line(index: &Index) -> String {
     let census = index.rank_census();
     let ranks = std::str::from_utf8(taxonomy::RANKS).expect("ascii");
@@ -646,7 +738,8 @@ fn main() -> Result<()> {
                 Some(path) => curate::load(&reference, path)?,
                 None => None,
             };
-            // The oversize list needs labels, which the survey cache does not store.
+            // The oversize list is the one thing the cache cannot reproduce --
+            // it needs the labels, which a summary deliberately does not keep.
             ensure!(
                 !(cached.is_some() && oversize.is_some()),
                 "--oversize-list needs the labels, which a survey cache does not store; \
@@ -691,7 +784,9 @@ fn main() -> Result<()> {
                 let output = output.expect("checked above");
                 let selection = curate::select(&survey, &policy, select, seed);
                 let invariants = curate::invariants(&survey, &selection);
-                // A vanished lineage is a bug, not a policy outcome.
+                // A lineage that vanished is a bug, not a policy outcome: the
+                // whole design rests on being able to validate a curated
+                // database against uncurated name counts.
                 ensure!(
                     invariants.groups_preserved && invariants.names_preserved,
                     "group preservation failed; lineages lost: {:?}",

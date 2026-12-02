@@ -1,4 +1,25 @@
-# AVX2 baseline: the bit-sliced rank kernels vectorise well on it.
-# Never use target-cpu=native for release builds.
+# Instruction-set floor for every build of this crate.
+#
+# x86-64-v3 (AVX2, Haswell 2013+). This was measured and *rejected* once before,
+# and the rejection was correct at the time: the hottest loop in the crate,
+# `ripple_add`, guarded its store with `if c == 0 { continue; }`, which LLVM will
+# not speculate, so the kernel did not vectorise at any instruction-set level and
+# a wider ISA had nothing to work with.
+#
+# Once the rank sweep stopped forcing sparse rows through that loop, the guard
+# came off the dense kernel (`ripple_add_dense`) and the carry-save accumulator
+# (`csa_fold`) arrived -- both straight boolean arithmetic over equal-length
+# slices. Re-measured against the 1.5M-reference EUKARYOME index, v3 is worth
+# **-22% of rank time**, far outside this host's ~5% noise floor. See
+# docs/RANK_results.md for the paired numbers.
+#
+# The cost is portability: v3 excludes pre-2013 x86. That is a narrower cut than
+# the crate's existing glibc >= 2.34 floor already makes.
+#
+# `target-cpu=native` (AVX-512, on a host that has it) measured a further 0.9% --
+# noise. There is no case for going wider here.
+#
+# Never set target-cpu=native in this file: a shipped binary must not depend on
+# the instruction set of whichever machine happened to build it.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "target-cpu=x86-64-v3"]

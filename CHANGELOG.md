@@ -1,4 +1,13 @@
-## [0.14.0]
+
+## [0.15.0]
+
+### Performance
+- Bootstrap seed hashing is batched eight-wide over AVX2, falling back to one BLAKE3 hash per seed where it isn't available.
+- A new counting network for postings runs on AVX-512 where present, chosen once at startup; the existing network is used otherwise.
+- The consensus vote is tallied by reference id instead of by name, and blocked-row counting adapts to the number of threads in use.
+- First-touch validation is branch-free, bitmap rows are read in place on the forward strand, and the rank sweep's row lookups are reused instead of redone.
+- Noticeably faster on `--strand plus`, the default: roughly 10-25% fewer cycles on typical single-thread runs, and up to about 11% fewer cycles on the smallest databases on AVX-512 hardware. Gains shrink at higher thread counts, where the largest runs become memory-bound.
+
 
 ### Performance
 - Bootstrap replicates are counted with a bit-sliced carry-save network instead of adding each drawn row in turn. Output is unchanged.

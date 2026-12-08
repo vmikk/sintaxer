@@ -1,4 +1,4 @@
-//! Bottom-k MinHash over the 16-bit word universe, for curation only.
+//! One-permutation MinHash over the 16-bit word universe, for curation only.
 //!
 //! Selection compares references by k-mer content, and the word universe here
 //! is exactly 65,536 values wide (`K = 8`). A bijective permutation of `u16`
@@ -6,22 +6,34 @@
 //! never share a hash, so the usual "hash collisions bias the estimate" caveat
 //! does not apply.
 //!
+//! The permuted range is split into `S` equal bins and each bin keeps its
+//! minimum (one-permutation hashing). Bins line up across records, so a band
+//! of [`BAND`] bins agrees with probability about `J^4`. An empty bin borrows
+//! from the first non-empty bin on a fixed probe sequence (densification), so
+//! short records keep that curve too.
+//!
+//! Version 1 cut its bands from one sorted bottom-32 sample, which matched
+//! far less often beyond the first band.
+//!
 //! This module is not part of the classification contract. Changing it changes
 //! which references a curated database keeps, never how a query is scored, so
 //! it carries its own version rather than moving `ALGORITHM_VERSION`.
 
 /// Selection contract version. Independent of `ALGORITHM_VERSION`: curation
 /// changes the database, never the classifier.
-pub const CURATION_VERSION: u32 = 1;
+///
+/// 2: aligned, densified bins instead of a sliced bottom-k sample. Changes
+/// every selector's output and invalidates survey caches.
+pub const CURATION_VERSION: u32 = 2;
 
-/// Values per LSH band. Four `u16` fill a `u64` key exactly.
+/// Bins per LSH band. Four `u16` fill a `u64` key exactly.
 pub const BAND: usize = 4;
 
 /// A bijection on `u16`.
 ///
 /// Each step is invertible mod 2^16 -- xor-shift-right is its own inverse
 /// family, and an odd multiplier is a unit -- so the composition is a
-/// permutation, which is what makes the bottom-k sample uniform.
+/// permutation, which is what makes each bin's minimum a uniform draw.
 pub fn permute(word: u16) -> u16 {
     let mut x = word;
     x ^= x >> 8;
@@ -32,7 +44,8 @@ pub fn permute(word: u16) -> u16 {
     x
 }
 
-/// The `S` smallest permuted words, ascending.
+/// The smallest permuted word in each of `S` equal bins, densified.
+/// Empty only for an empty word set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sketch<const S: usize> {
     values: [u16; S],
@@ -49,12 +62,10 @@ impl<const S: usize> Default for Sketch<S> {
 }
 
 impl<const S: usize> Sketch<S> {
+    /// The bins, in bin order: all `S` of them, or none for an empty word set.
     pub fn values(&self) -> &[u16] {
         &self.values[..self.len as usize]
     }
-    /// A `u64` LSH key over band `band`, or `None` past the end of the sketch.
-    /// Equal keys mean `BAND` consecutive min-hashes agree, which is the
-    /// standard amplified estimator for "these two are close".
     /// Rebuild from the values [`Sketch::values`] returned, for the curation
     /// survey cache.
     ///
@@ -71,6 +82,9 @@ impl<const S: usize> Sketch<S> {
             len: len as u16,
         }
     }
+    /// A `u64` LSH key over band `band`, or `None` past the end of the sketch.
+    /// Equal keys mean `BAND` aligned bins agree, which is the standard
+    /// amplified estimator for "these two are close".
     pub fn band(&self, band: usize) -> Option<u64> {
         let start = band * BAND;
         let end = start + BAND;
@@ -85,56 +99,51 @@ impl<const S: usize> Sketch<S> {
     }
 }
 
-/// Bottom-`S` sketch of an ascending, distinct word list (as produced by
+/// One-permutation sketch of a distinct word list (as produced by
 /// [`crate::sequence::unique_words`]).
 ///
-/// Linear scan with an insertion into a sorted window: `S` is small and the
-/// input is a few hundred words, so this beats sorting the whole permuted set.
+/// An empty bin `i` probes bins `(a·t + c) mod S` with an odd `a` and `c` from
+/// `permute(i)`, which visits every bin. A borrowed value lies in its source
+/// bin's range, so it only matches a record that borrowed from the same bin.
 pub fn sketch<const S: usize>(words: &[u16]) -> Sketch<S> {
-    let mut out = Sketch::<S>::default();
-    let mut len = 0usize;
+    const { assert!(S.is_power_of_two() && S >= 2 && S <= 1 << 16) };
+    let shift = 16 - S.trailing_zeros();
+    let mut bins = [None::<u16>; S];
     for &word in words {
         let value = permute(word);
-        if len == S && value >= out.values[S - 1] {
-            continue;
+        let bin = &mut bins[usize::from(value >> shift)];
+        if bin.is_none_or(|min| value < min) {
+            *bin = Some(value);
         }
-        let mut i = len.min(S - 1);
-        while i > 0 && out.values[i - 1] > value {
-            out.values[i] = out.values[i - 1];
-            i -= 1;
-        }
-        out.values[i] = value;
-        len = (len + 1).min(S);
     }
-    out.len = len as u16;
+    let mut out = Sketch::<S>::default();
+    if words.is_empty() {
+        return out;
+    }
+    for (i, slot) in out.values.iter_mut().enumerate() {
+        *slot = match bins[i] {
+            Some(value) => value,
+            None => {
+                let h = usize::from(permute(i as u16));
+                let (a, c) = ((h >> 8) | 1, h);
+                (0..S)
+                    .find_map(|t| bins[(a * t + c) % S])
+                    .expect("a non-empty word set fills some bin")
+            }
+        };
+    }
+    out.len = S as u16;
     out
 }
 
-/// Bottom-k Jaccard estimate.
+/// One-permutation Jaccard estimate: the fraction of aligned bins that agree.
 ///
-/// Merge both sketches, take the `S` smallest distinct values -- that set is a
-/// uniform sample of the union -- and report the fraction of it present in
-/// both. One linear pass, no allocation.
+/// Unbiased for densified bins.
 pub fn jaccard<const S: usize>(a: &Sketch<S>, b: &Sketch<S>) -> f32 {
     let (x, y) = (a.values(), b.values());
-    let (mut i, mut j) = (0usize, 0usize);
-    let (mut seen, mut shared) = (0usize, 0usize);
-    while seen < S && (i < x.len() || j < y.len()) {
-        let take = match (x.get(i), y.get(j)) {
-            (Some(&u), Some(&v)) => u.min(v),
-            (Some(&u), None) => u,
-            (None, Some(&v)) => v,
-            (None, None) => break,
-        };
-        let in_a = x.get(i) == Some(&take);
-        let in_b = y.get(j) == Some(&take);
-        i += usize::from(in_a);
-        j += usize::from(in_b);
-        shared += usize::from(in_a && in_b);
-        seen += 1;
-    }
-    if seen == 0 {
+    if x.is_empty() || y.is_empty() {
         return 0.0;
     }
-    shared as f32 / seen as f32
+    let shared = x.iter().zip(y).filter(|(u, v)| u == v).count();
+    shared as f32 / S as f32
 }

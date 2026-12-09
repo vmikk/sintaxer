@@ -22,12 +22,12 @@ use crate::{
     taxonomy::{self, TreeBuilder},
 };
 use anyhow::{Context, Result, ensure};
-use std::{io::Write, path::Path};
+use std::{io::Write, path::Path, sync::mpsc};
 
-/// Sketch width. Bottom-32 over a 65,536-word universe has a standard error of
-/// about 0.03 at J = 0.97, which is coarse for *measuring* identity but ample
-/// for *ranking* "least like what I already picked", which is all selection
-/// needs.
+/// Sketch width: 32 aligned bins of 2,048 words each (see [`crate::sketch`]).
+/// Its Jaccard estimate has a standard error of about 0.03 at J = 0.97, which
+/// is coarse for *measuring* identity but ample for *ranking* "least like what
+/// I already picked", which is all selection needs.
 pub const SKETCH: usize = 32;
 
 /// Properties of a record itself, not of any policy.
@@ -264,74 +264,126 @@ fn is_organellar(domain: &str) -> bool {
 /// record past that length, streamed as it is seen, because labels are the one
 /// thing a summary deliberately does not retain -- holding 1.55 million of them
 /// would cost more than the rest of the pass.
-pub fn survey(reference: &Path, mut oversize: Option<(usize, &mut dyn Write)>) -> Result<Survey> {
-    let mut tree = TreeBuilder::default();
-    let mut summaries: Vec<Summary> = Vec::new();
-    let mut parse_failures = Vec::new();
-    let (mut records, mut bases) = (0u64, 0u64);
-    let (mut unknown_bases, mut unknown_records) = (0u64, 0u64);
-
+///
+/// With `threads > 1` the per-record work (lineage, words, digest, sketch) runs
+/// on that many workers while this thread reads the input and takes results
+/// back in input order. Everything order-dependent stays here, so the survey is
+/// identical at any thread count.
+pub fn survey(
+    reference: &Path,
+    mut oversize: Option<(usize, &mut dyn Write)>,
+    threads: usize,
+) -> Result<Survey> {
+    let mut pass = Pass::default();
     let mut reader = input::reader(reference)?.context("empty reference database")?;
-    while let Some(record) = reader.next() {
-        let record = record.context("reading reference FASTA")?;
-        ensure!(
-            record.format() == needletail::parser::Format::Fasta,
-            "references must be FASTA"
-        );
-        let ordinal = u32::try_from(records).context("too many reference sequences")?;
-        records += 1;
-        let label = input::label(record.id())?;
-        let lineage = match taxonomy::parse(&label) {
-            Ok(lineage) => lineage,
-            Err(error) => {
-                // Cap what we retain: a badly broken file should not be able to
-                // turn a diagnostic into an out-of-memory.
-                if parse_failures.len() < 64 {
-                    parse_failures.push((ordinal, format!("{label:?}: {error}")));
-                }
-                continue;
+    let mut failed = None;
+    // Up to `BATCH` records. A read error is raised only once every record
+    // before it has been taken.
+    let mut next_batch = || -> Vec<(String, Vec<u8>)> {
+        const BATCH: usize = 256;
+        let mut batch = Vec::new();
+        while failed.is_none() && batch.len() < BATCH {
+            let Some(record) = reader.next() else { break };
+            let read = (|| -> Result<(String, Vec<u8>)> {
+                let record = record.context("reading reference FASTA")?;
+                ensure!(
+                    record.format() == needletail::parser::Format::Fasta,
+                    "references must be FASTA"
+                );
+                Ok((input::label(record.id())?, record.seq().into_owned()))
+            })();
+            match read {
+                Ok(item) => batch.push(item),
+                Err(error) => failed = Some(error),
             }
-        };
-        let (seq, unknown) = sequence::normalize(&record.seq());
-        bases += seq.len() as u64;
-        unknown_bases += unknown as u64;
-        unknown_records += u64::from(unknown > 0);
-        let words = sequence::unique_words(&seq);
-        // Ambiguity here means "carries no k-mer", which is every base outside
-        // ACGT -- not just the bytes `normalize` failed to recognise. An N-rich
-        // record breaks the window exactly as a `@` would.
-        let ambiguous = seq
-            .iter()
-            .filter(|b| !matches!(b, b'A' | b'C' | b'G' | b'T'))
-            .count();
-
-        let mut flags = 0u8;
-        if lineage[FAMILY].is_none() && lineage[GENUS].is_none() {
-            flags |= flag::SHALLOW;
         }
-        if lineage[DOMAIN].as_deref().is_some_and(is_organellar) {
-            flags |= flag::ORGANELLAR;
-        }
-        if let Some((threshold, list)) = oversize.as_mut()
-            && seq.len() > *threshold
-        {
-            writeln!(list, "{label}\t{}", seq.len()).context("writing oversize list")?;
-        }
+        batch
+    };
 
-        let mut digest = [0u8; 16];
-        digest.copy_from_slice(&blake3::hash(&seq).as_bytes()[..16]);
-
-        summaries.push(Summary {
-            ordinal,
-            group: tree.insert(lineage)?,
-            length: u32::try_from(seq.len()).context("reference sequence too long")?,
-            words: words.len() as u32,
-            ambiguous: ambiguous as u32,
-            digest,
-            sketch: sketch::sketch::<SKETCH>(&words),
-            flags,
-        });
+    if threads <= 1 {
+        loop {
+            let batch = next_batch();
+            if batch.is_empty() {
+                break;
+            }
+            for (label, seq) in batch {
+                let record = survey_one(&label, &seq);
+                pass.take(label, record, &mut oversize)?;
+            }
+        }
+    } else {
+        std::thread::scope(|scope| -> Result<()> {
+            let mut senders = Vec::new();
+            let mut receivers = Vec::new();
+            let mut handles = Vec::new();
+            for worker in 0..threads {
+                let (tx, rx) = mpsc::sync_channel::<Vec<(String, Vec<u8>)>>(1);
+                let (result_tx, result_rx) = mpsc::sync_channel::<Vec<(String, Record)>>(1);
+                handles.push(
+                    std::thread::Builder::new()
+                        .name(format!("sintaxer-survey-{worker}"))
+                        .spawn_scoped(scope, move || {
+                            while let Ok(batch) = rx.recv() {
+                                let done = batch
+                                    .into_iter()
+                                    .map(|(label, seq)| {
+                                        let record = survey_one(&label, &seq);
+                                        (label, record)
+                                    })
+                                    .collect();
+                                if result_tx.send(done).is_err() {
+                                    break;
+                                }
+                            }
+                        })?,
+                );
+                senders.push(tx);
+                receivers.push(result_rx);
+            }
+            let result = (|| -> Result<()> {
+                loop {
+                    let mut sent = 0;
+                    for sender in &senders {
+                        let batch = next_batch();
+                        if batch.is_empty() {
+                            break;
+                        }
+                        sender.send(batch).context("survey worker stopped")?;
+                        sent += 1;
+                    }
+                    if sent == 0 {
+                        return Ok(());
+                    }
+                    for receiver in receivers.iter().take(sent) {
+                        for (label, record) in receiver.recv().context("survey worker stopped")? {
+                            pass.take(label, record, &mut oversize)?;
+                        }
+                    }
+                }
+            })();
+            drop(senders);
+            drop(receivers);
+            let mut panicked = false;
+            for handle in handles {
+                panicked |= handle.join().is_err();
+            }
+            ensure!(!panicked, "survey worker panicked");
+            result
+        })?;
     }
+    if let Some(error) = failed {
+        return Err(error);
+    }
+
+    let Pass {
+        tree,
+        summaries,
+        parse_failures,
+        records,
+        bases,
+        unknown_bases,
+        unknown_records,
+    } = pass;
     ensure!(!summaries.is_empty(), "empty reference database");
     let (index_of, groups) = index_groups(&tree, &summaries)?;
 
@@ -346,6 +398,108 @@ pub fn survey(reference: &Path, mut oversize: Option<(usize, &mut dyn Write)>) -
         unknown_records,
         parse_failures,
     })
+}
+
+/// What pass 1 learns about one record on its own.
+struct Record {
+    lineage: std::result::Result<taxonomy::Lineage, String>,
+    length: usize,
+    unknown: usize,
+    words: u32,
+    ambiguous: u32,
+    digest: [u8; 16],
+    sketch: Sketch<SKETCH>,
+    flags: u8,
+}
+
+/// The per-record work of [`survey`]; any worker may do it.
+fn survey_one(label: &str, raw: &[u8]) -> Record {
+    let lineage = taxonomy::parse(label).map_err(|error| format!("{label:?}: {error}"));
+    let (seq, unknown) = sequence::normalize(raw);
+    let words = sequence::unique_words(&seq);
+    // Ambiguity here means "carries no k-mer", which is every base outside
+    // ACGT -- not just the bytes `normalize` failed to recognise. An N-rich
+    // record breaks the window exactly as a `@` would.
+    let ambiguous = seq
+        .iter()
+        .filter(|b| !matches!(b, b'A' | b'C' | b'G' | b'T'))
+        .count();
+    let mut flags = 0u8;
+    if let Ok(lineage) = &lineage {
+        if lineage[FAMILY].is_none() && lineage[GENUS].is_none() {
+            flags |= flag::SHALLOW;
+        }
+        if lineage[DOMAIN].as_deref().is_some_and(is_organellar) {
+            flags |= flag::ORGANELLAR;
+        }
+    }
+    let mut digest = [0u8; 16];
+    digest.copy_from_slice(&blake3::hash(&seq).as_bytes()[..16]);
+    Record {
+        lineage,
+        length: seq.len(),
+        unknown,
+        words: words.len() as u32,
+        ambiguous: ambiguous as u32,
+        digest,
+        sketch: sketch::sketch::<SKETCH>(&words),
+        flags,
+    }
+}
+
+/// What pass 1 accumulates, in input order.
+#[derive(Default)]
+struct Pass {
+    tree: TreeBuilder,
+    summaries: Vec<Summary>,
+    parse_failures: Vec<(u32, String)>,
+    records: u64,
+    bases: u64,
+    unknown_bases: u64,
+    unknown_records: u64,
+}
+
+impl Pass {
+    /// Place the next record in input order.
+    fn take(
+        &mut self,
+        label: String,
+        record: Record,
+        oversize: &mut Option<(usize, &mut dyn Write)>,
+    ) -> Result<()> {
+        let ordinal = u32::try_from(self.records).context("too many reference sequences")?;
+        self.records += 1;
+        let lineage = match record.lineage {
+            Ok(lineage) => lineage,
+            Err(message) => {
+                // Cap what we retain: a badly broken file should not be able to
+                // turn a diagnostic into an out-of-memory.
+                if self.parse_failures.len() < 64 {
+                    self.parse_failures.push((ordinal, message));
+                }
+                return Ok(());
+            }
+        };
+        self.bases += record.length as u64;
+        self.unknown_bases += record.unknown as u64;
+        self.unknown_records += u64::from(record.unknown > 0);
+        if let Some((threshold, list)) = oversize.as_mut()
+            && record.length > *threshold
+        {
+            writeln!(list, "{label}\t{}", record.length).context("writing oversize list")?;
+        }
+        self.summaries.push(Summary {
+            ordinal,
+            group: self.tree.insert(lineage)?,
+            length: u32::try_from(record.length).context("reference sequence too long")?,
+            words: record.words,
+            ambiguous: record.ambiguous,
+            digest: record.digest,
+            sketch: record.sketch,
+            flags: record.flags,
+        });
+        Ok(())
+    }
 }
 
 /// Node ID -> group index, and the groups themselves.
@@ -587,7 +741,10 @@ pub fn load(reference: &Path, path: &Path) -> Result<Option<Survey>> {
         digest.copy_from_slice(c.take(16)?);
         let flags = c.u8()?;
         let width = c.u8()? as usize;
-        ensure!(width <= SKETCH, "corrupt sketch in survey cache");
+        ensure!(
+            width == 0 || width == SKETCH,
+            "corrupt sketch in survey cache"
+        );
         for value in values.iter_mut().take(width) {
             *value = u16::from_le_bytes(c.take(2)?.try_into().unwrap());
         }
@@ -1208,10 +1365,11 @@ pub enum Selector {
     /// Keep as many representatives as the group's own diversity calls for.
     ///
     /// A count cap assumes every lineage of a given size is equally redundant,
-    /// and on EUKARYOME 2.2 that is badly wrong: covering *Penicillium* takes
-    /// 1,080 of its 21,755 members while Rozellomycota needs 7,130 of 11,215.
-    /// A cap of 100 keeps 9.3% of one lineage's distinct neighbourhoods and
-    /// 1.4% of the other's, which is where the sensitivity cliff comes from.
+    /// and on EUKARYOME 2.2 that is badly wrong: at four bands, covering
+    /// *Penicillium* takes 541 of its 21,755 members while Rozellomycota needs
+    /// 6,234 of 11,215. A cap of 100 keeps 18% of one lineage's distinct
+    /// neighbourhoods and 1.6% of the other's, which is where the sensitivity
+    /// cliff comes from.
     ///
     /// So: walk the group densest-member-first and keep a record only when no
     /// already-kept record shares an LSH band with it. Dense-first is the
@@ -1248,7 +1406,7 @@ pub enum Selector {
 ///
 /// Calibrated against the measured distribution, not guessed: on EUKARYOME ITS
 /// the within-lineage sketch distance runs p25 0.72, median 0.84, p75 0.94,
-/// p95 1.00. Congeneric ITS really does share few 8-mers -- a Jaccard of 0.16
+/// p95 1.00 (0.66, 0.78, 0.88, 0.97 with version-2 sketches). Congeneric ITS really does share few 8-mers -- a Jaccard of 0.16
 /// is about 79% nucleotide identity, since one mismatch destroys eight words --
 /// so a low ceiling would flatten genuine diversity rather than protect it.
 /// This sits just above the measured p75, which leaves the bulk of real
@@ -1257,7 +1415,7 @@ pub enum Selector {
 /// was set from, so it can be re-derived for any other database.
 pub const DIVERSITY_CEILING: f32 = 0.95;
 
-/// LSH bands used for the density proxy. Each covers `sketch::BAND` min-hashes.
+/// LSH bands used for the density proxy. Each covers `sketch::BAND` bins.
 const DENSITY_BANDS: usize = 4;
 
 #[derive(Clone, Debug, Default)]
@@ -1516,9 +1674,9 @@ pub fn select(survey: &Survey, policy: &Policy, selector: Selector, seed: u64) -
 
 /// LSH bands a full-width sketch affords.
 ///
-/// Each band is `sketch::BAND` consecutive min-hashes, so two records share one
-/// only when all four agree -- probability `J^4` at Jaccard `J`. Over `b` bands
-/// the chance of matching somewhere is `1 - (1 - J^4)^b`, which is the radius
+/// Each band is `sketch::BAND` aligned bins, so two records share one only
+/// when all four agree -- probability `J^4` at Jaccard `J`. Over `b` bands the
+/// chance of matching somewhere is `1 - (1 - J^4)^b`, which is the radius
 /// [`Selector::Cover`] is really working at:
 ///
 /// | J | b = 1 | b = 2 | b = 4 | b = 8 |
@@ -1528,11 +1686,14 @@ pub fn select(survey: &Survey, policy: &Policy, selector: Selector, seed: u64) -
 /// | 0.80 | 41% | 65% | 88% | 99% |
 /// | 0.90 | 66% | 88% | 99% | ~100% |
 ///
+/// Measured as well as derived: random pairs and real congeneric pairs at
+/// `J >= 0.7` follow it, and below that real pairs collide somewhat less often.
+///
 /// More bands means a looser radius and so more compression. Four is the
-/// default: it collapses records above roughly 80% Jaccard reliably and leaves
-/// anything below 70% largely alone, and within-lineage distance on this
-/// database has a median of 0.84, so most congeners never become candidates
-/// for collapsing at all.
+/// default: it collapses pairs above 80% Jaccard reliably and fewer than a
+/// quarter of those at 50%, and within-lineage distance on EUKARYOME 2.2 has
+/// a median of 0.78, so most congeners never become candidates for
+/// collapsing at all.
 pub const BANDS: usize = SKETCH / sketch::BAND;
 
 /// Keep one representative per LSH neighbourhood, densest neighbourhood first.
@@ -1560,10 +1721,8 @@ fn select_cover(survey: &Survey, policy: &Policy, members: &mut Vec<u32>, cap: u
     let mut kept = Vec::new();
     for idx in order {
         let sketch = survey.summaries[members[idx] as usize].sketch;
-        // Too few words to fill even one band: keep it rather than assume some
-        // neighbour speaks for it, because nothing here can tell whether one
-        // does. Only reachable for records reinstated by group preservation,
-        // since `min_words` otherwise guarantees a full-width sketch.
+        // No words, so no sketch: keep it rather than assume a neighbour speaks
+        // for it. Only reachable for records reinstated by group preservation.
         let judgeable = sketch.band(0).is_some();
         let covered = judgeable
             && (0..bands).any(|b| sketch.band(b).is_some_and(|key| claimed[b].contains(&key)));
@@ -1586,8 +1745,8 @@ fn select_cover(survey: &Survey, policy: &Policy, members: &mut Vec<u32>, cap: u
 
 /// How many close relatives each member has, estimated by LSH banding.
 ///
-/// Two records share a band key only when `sketch::BAND` consecutive min-hashes
-/// agree, which is the standard amplified test for "these are near-duplicates".
+/// Two records share a band key only when `sketch::BAND` aligned bins agree,
+/// which is the standard amplified test for "these are near-duplicates".
 /// Summing bucket co-occupancy over several bands gives an O(n) stand-in for
 /// counting neighbours, which would otherwise be the one quadratic step here.
 fn density(survey: &Survey, members: &[u32]) -> Vec<u32> {

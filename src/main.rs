@@ -205,6 +205,9 @@ enum Command {
         /// instead of once per arm.
         #[arg(long)]
         survey_cache: Option<PathBuf>,
+        /// Workers for the survey pass. Its output is the same at any count.
+        #[arg(short, long, default_value_t = default_threads())]
+        threads: usize,
     },
     /// Read metadata, optionally verifying the entire index.
     Inspect {
@@ -670,6 +673,7 @@ fn main() -> Result<()> {
             drop_organellar,
             oversize_list,
             survey_cache,
+            threads,
         } => {
             // Curation reads the input twice, so it cannot take a stream.
             ensure!(
@@ -690,6 +694,7 @@ fn main() -> Result<()> {
                 );
             }
             ensure!(cap > 0, "cap must be at least 1");
+            ensure!((1..=1024).contains(&threads), "threads must be in 1..=1024");
             ensure!(
                 shallow_cap.len() == 3 && shallow_cap.iter().all(|&c| c > 0),
                 "shallow-cap takes three positive values: covered,orphan-order,unplaced"
@@ -756,6 +761,7 @@ fn main() -> Result<()> {
                         oversize
                             .as_mut()
                             .map(|w| (policy.demote_length, w as &mut dyn Write)),
+                        threads,
                     )?;
                     if let Some(path) = survey_cache.as_deref() {
                         curate::save(&survey, &reference, path)?;

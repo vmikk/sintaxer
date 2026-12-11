@@ -51,6 +51,51 @@ pub fn stride(lanes: usize) -> usize {
     lanes.max(1).div_ceil(BLOCK_LANES) * BLOCK_LANES
 }
 
+/// A `u64` buffer whose first lane starts a 64-byte cache line.
+///
+/// Rows are a multiple of 64 lanes apart, so with the first row on a line
+/// boundary no vector load straddles two lines. A `Vec<u64>` is only 8-byte
+/// aligned and the allocator often returns large buffers 16 bytes past a page,
+/// which made the counting network 18% slower.
+#[derive(Clone, Debug, Default)]
+pub struct Lines {
+    buf: Vec<u64>,
+    start: usize,
+    len: usize,
+}
+
+impl Lines {
+    /// Exactly `len` lanes, all zero.
+    pub fn zeroed(&mut self, len: usize) {
+        self.buf.clear();
+        self.buf.resize(len + 7, 0);
+        // A line boundary is at most seven lanes in.
+        self.start = (64 - self.buf.as_ptr() as usize % 64) % 64 / 8;
+        self.len = len;
+    }
+
+    /// At least `len` lanes. Existing lanes keep their values unless the
+    /// buffer has to grow, in which case it comes back all zero.
+    pub fn grow(&mut self, len: usize) {
+        if len > self.len {
+            self.zeroed(len);
+        }
+    }
+}
+
+impl std::ops::Deref for Lines {
+    type Target = [u64];
+    fn deref(&self) -> &[u64] {
+        &self.buf[self.start..self.start + self.len]
+    }
+}
+
+impl std::ops::DerefMut for Lines {
+    fn deref_mut(&mut self) -> &mut [u64] {
+        &mut self.buf[self.start..self.start + self.len]
+    }
+}
+
 #[inline(always)]
 fn xor(a: Chunk, b: Chunk) -> Chunk {
     [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
@@ -71,6 +116,8 @@ fn or(a: Chunk, b: Chunk) -> Chunk {
 /// the instruction set; see [`Shared`] and [`Majority`].
 pub trait Adder {
     fn csa(a: Chunk, b: Chunk, c: Chunk) -> (Chunk, Chunk);
+    /// The same adder on one lane, for loops LLVM vectorises itself.
+    fn lane(a: u64, b: u64, c: u64) -> (u64, u64);
 }
 
 /// `a ^ b` shared between sum and carry: five operations, the fewest AVX2
@@ -89,12 +136,21 @@ impl Adder for Shared {
         let u = xor(a, b);
         (xor(u, c), or(and(a, b), and(u, c)))
     }
+    #[inline(always)]
+    fn lane(a: u64, b: u64, c: u64) -> (u64, u64) {
+        let u = a ^ b;
+        (u ^ c, (a & b) | (u & c))
+    }
 }
 
 impl Adder for Majority {
     #[inline(always)]
     fn csa(a: Chunk, b: Chunk, c: Chunk) -> (Chunk, Chunk) {
         (xor(xor(a, b), c), or(and(a, b), and(c, or(a, b))))
+    }
+    #[inline(always)]
+    fn lane(a: u64, b: u64, c: u64) -> (u64, u64) {
+        (a ^ b ^ c, (a & b) | (c & (a | b)))
     }
 }
 

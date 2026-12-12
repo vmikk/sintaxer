@@ -114,8 +114,9 @@ pub struct Engine {
     /// Per drawn row, the position its sparse postings have been read to.
     cursors: Vec<usize>,
     /// Drawn rows' membership for the current tile, `stride` lanes each.
-    matrix: Vec<u64>,
-    planes: Vec<u64>,
+    /// Line-aligned, like the planes: see [`bits::Lines`].
+    matrix: bits::Lines,
+    planes: bits::Lines,
     valid: Vec<u64>,
     best: Vec<u64>,
     /// Each replicate's draws as matrix rows.
@@ -370,9 +371,7 @@ pub fn bitsliced_tops(
 
         // Every lane of every row it needs is written below, so the matrix is
         // only ever grown, never cleared.
-        if ws.matrix.len() < rows.len() * stride {
-            ws.matrix.resize(rows.len() * stride, 0);
-        }
+        ws.matrix.grow(rows.len() * stride);
         for ((row, cursor), out) in rows
             .iter()
             .zip(&mut ws.cursors)
@@ -387,8 +386,10 @@ pub fn bitsliced_tops(
                 row.tile_bits(start, cursor, out);
             }
         }
-        ws.planes.resize(depth * stride, 0);
+        ws.planes.grow(depth * stride);
         ws.best.resize(stride, 0);
+        // Borrowed once per tile, not re-sliced on every row the loop reads.
+        let (matrix, planes): (&[u64], &mut [u64]) = (&ws.matrix, &mut ws.planes);
 
         for (b, top) in tops.iter_mut().enumerate() {
             let ceiling = ceilings[b];
@@ -431,9 +432,7 @@ pub fn bitsliced_tops(
                     };
                     let any = match bytes {
                         Some(bytes) => bits::and_bytes(best, bytes),
-                        None => {
-                            bits::and_lanes(best, &ws.matrix[slot as usize * stride..][..lanes])
-                        }
+                        None => bits::and_lanes(best, &matrix[slot as usize * stride..][..lanes]),
                     };
                     if !any {
                         whole = false;
@@ -460,18 +459,11 @@ pub fn bitsliced_tops(
             if weighted {
                 let draw_shifts: [u8; SAMPLE_SIZE] =
                     std::array::from_fn(|i| shifts[ws.draws[b][i] as usize]);
-                bits::count_weighted(
-                    &ws.matrix,
-                    &offsets,
-                    &draw_shifts,
-                    lanes,
-                    stride,
-                    &mut ws.planes,
-                );
+                bits::count_weighted(matrix, &offsets, &draw_shifts, lanes, stride, planes);
             } else {
-                bits::count32(&ws.matrix, &offsets, lanes, stride, &mut ws.planes);
+                bits::count32(matrix, &offsets, lanes, stride, planes);
             }
-            let max = bits::masked_max(&ws.planes, stride, depth, lanes, &ws.valid, &mut ws.best);
+            let max = bits::masked_max(planes, stride, depth, lanes, &ws.valid, &mut ws.best);
             let max = max as u8;
             if max == ceiling {
                 perfect[b] = true;

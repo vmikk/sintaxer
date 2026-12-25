@@ -17,7 +17,7 @@
 
 use crate::{
     K, SAMPLE_SIZE, WORDS, bits,
-    index::{Index, Layout, Row, RowRef},
+    index::{BITMAP_BLOCK, Index, Layout, Row, RowRef, TILE_BYTES},
     scoring::Top,
     weight,
 };
@@ -121,7 +121,10 @@ const LEVELS: usize = PLANE_CAP;
 /// Only ever called with level zero already full: when it has room the caller
 /// decodes the row straight into the free slot, which is the other half of the
 /// copies this arrangement avoids.
-fn csa_fold(
+///
+/// Generic over the full adder, like the replicate network.
+#[inline(always)]
+fn csa_fold<A: bits::Adder>(
     acc: &mut [u64],
     occupied: &mut [u8],
     carries: &mut [u64],
@@ -129,7 +132,7 @@ fn csa_fold(
     input: &[u64],
 ) {
     debug_assert_eq!(occupied[0], 2);
-    promote(acc, occupied, carries, lanes, 0, input);
+    promote::<A>(acc, occupied, carries, lanes, 0, input);
 }
 
 /// The carry-save cascade of [`csa_fold`], from `level` up.
@@ -137,7 +140,8 @@ fn csa_fold(
 /// At level zero the incoming value is `input`; above it, it is the carry the
 /// level below left in `carries`, and `input` is not read. `level` must be
 /// full on entry.
-fn promote(
+#[inline(always)]
+fn promote<A: bits::Adder>(
     acc: &mut [u64],
     occupied: &mut [u8],
     carries: &mut [u64],
@@ -176,9 +180,7 @@ fn promote(
             .zip(c)
             .zip(out.iter_mut())
         {
-            let ab = *sum ^ b;
-            *out = (*sum & b) | (ab & c);
-            *sum = ab ^ c;
+            (*sum, *out) = A::lane(*sum, b, c);
         }
         occupied[level] = 1;
         if free {
@@ -198,7 +200,8 @@ fn promote(
 /// cycles on a 15k-reference database. Taking the rows two at a time lets the
 /// adder read both where they already are. The carry is promoted exactly as
 /// `csa_fold` promotes it.
-fn fold_pair(
+#[inline(always)]
+fn fold_pair<A: bits::Adder>(
     acc: &mut [u64],
     occupied: &mut [u8],
     carries: &mut [u64],
@@ -229,7 +232,7 @@ fn fold_pair(
         if free {
             occupied[1] += 1;
         } else {
-            promote(acc, occupied, carries, lanes, 1, &[]);
+            promote::<A>(acc, occupied, carries, lanes, 1, &[]);
         }
     }
     let free = occupied[1] < 2;
@@ -277,23 +280,18 @@ fn fold_pair(
         {
             let b = u64::from_le_bytes(xw.try_into().expect("eight bytes"));
             let c = u64::from_le_bytes(yw.try_into().expect("eight bytes"));
-            let ab = *o ^ b;
-            *out = (*o & b) | (ab & c);
-            *o = ab ^ c;
+            (*o, *out) = A::lane(*o, b, c);
         }
         for lane in whole..lanes {
             let (b, c) = (padded(x, lane), padded(y, lane));
-            let o = ones[lane];
-            let ab = o ^ b;
-            out[lane] = (o & b) | (ab & c);
-            ones[lane] = ab ^ c;
+            (ones[lane], out[lane]) = A::lane(ones[lane], b, c);
         }
     }
     occupied[0] = 1;
     if free {
         occupied[1] += 1;
     } else {
-        promote(acc, occupied, carries, lanes, 1, &[]);
+        promote::<A>(acc, occupied, carries, lanes, 1, &[]);
     }
 }
 
@@ -378,9 +376,9 @@ pub struct Workspace {
     prefix: Box<[u16; WORDS / 64]>,
     /// Word-major candidate membership: one row per vocabulary position,
     /// [`bits::stride`] lanes wide so the counting network can read whole
-    /// chunks, padding lanes zero.
-    matrix: Vec<u64>,
-    candidate_planes: Vec<u64>,
+    /// chunks, padding lanes zero. Line-aligned, like the planes.
+    matrix: bits::Lines,
+    candidate_planes: bits::Lines,
     valid: Vec<u64>,
     /// Exact match count against the whole query vocabulary, per reference.
     pub counts: Vec<u16>,
@@ -554,6 +552,8 @@ fn count_blocks<const COPY: usize, const LIMIT: usize>(
 /// free level-zero slot, or into the scratch tile and then through
 /// [`csa_fold`]. On a four-tile database the final tile used to send every
 /// row that way: about a quarter of all folding cycles on ncbi_16s.
+///
+/// On an AVX-512 host this runs [`crate::simd::fold_dense`] instead.
 fn fold_dense(scratch: &mut Scratch, rows: &[Row<'_>], start: usize, lanes: usize) {
     let Scratch {
         tile,
@@ -562,6 +562,23 @@ fn fold_dense(scratch: &mut Scratch, rows: &[Row<'_>], start: usize, lanes: usiz
         carries,
         ..
     } = scratch;
+    if !crate::simd::fold_dense(tile, acc, occupied, carries, rows, start, lanes) {
+        fold_dense_with::<bits::Shared>(tile, acc, occupied, carries, rows, start, lanes);
+    }
+}
+
+/// [`fold_dense`] with a chosen full adder. Inlined, so it is compiled for the
+/// caller's instruction set.
+#[inline(always)]
+pub(crate) fn fold_dense_with<A: bits::Adder>(
+    tile: &mut [u64],
+    acc: &mut [u64],
+    occupied: &mut [u8],
+    carries: &mut [u64],
+    rows: &[Row<'_>],
+    start: usize,
+    lanes: usize,
+) {
     let mut single = |row: &Row<'_>, acc: &mut [u64], occupied: &mut [u8], carries: &mut [u64]| {
         if occupied[0] < 2 {
             // Room at the bottom: decode into the accumulator slot
@@ -571,7 +588,7 @@ fn fold_dense(scratch: &mut Scratch, rows: &[Row<'_>], start: usize, lanes: usiz
             occupied[0] += 1;
         } else {
             row.dense_tile(start, &mut tile[..lanes]);
-            csa_fold(acc, occupied, carries, lanes, &tile[..lanes]);
+            csa_fold::<A>(acc, occupied, carries, lanes, &tile[..lanes]);
         }
     };
     let mut pending: Option<(&Row<'_>, &[u8])> = None;
@@ -579,7 +596,7 @@ fn fold_dense(scratch: &mut Scratch, rows: &[Row<'_>], start: usize, lanes: usiz
         let bytes = row.dense_bytes_upto(start, lanes);
         match pending.take() {
             None => pending = Some((row, bytes)),
-            Some((_, first)) => fold_pair(acc, occupied, carries, lanes, first, bytes),
+            Some((_, first)) => fold_pair::<A>(acc, occupied, carries, lanes, first, bytes),
         }
     }
     if let Some((row, _)) = pending {
@@ -631,8 +648,6 @@ struct Sweep<'a> {
     /// all of it rather than once per query.
     core: usize,
     blocked: usize,
-    /// Counter planes the dense rows need.
-    depth: usize,
     /// Byte offsets into the blocked rows, then posting offsets into the plain.
     cursors: Vec<usize>,
     /// Every word's row, in vocabulary order, for the replicates to reuse.
@@ -661,8 +676,6 @@ impl<'a> Sweep<'a> {
         let group = |kind| rows.iter().filter(|(_, row)| row.layout == kind).count();
         let dense = group(Layout::Bitmap);
         let blocked = group(Layout::Blocked);
-        let depth = depth_for(dense);
-        debug_assert!(depth <= PLANE_CAP);
         let dense_words = rows[..dense].iter().map(|&(word, _)| word).collect();
         let rows: Vec<Row<'a>> = rows.into_iter().map(|(_, row)| row).collect();
         let cursors = vec![0; rows.len() - dense];
@@ -672,7 +685,6 @@ impl<'a> Sweep<'a> {
             dense,
             core: 0,
             blocked,
-            depth,
             cursors,
             refs,
         })
@@ -692,6 +704,7 @@ fn sweep<'a>(
     let core = share_core(queries);
     let widest = queries.iter().map(|q| q.blocked).max().unwrap_or(0);
     let mut spans: Vec<(&'a [u8], usize)> = Vec::with_capacity(widest);
+    let mut bitmaps: Vec<Row<'a>> = Vec::with_capacity(widest);
     let mut start = 0;
     while start < n {
         let width = (n - start).min(TILE);
@@ -723,7 +736,16 @@ fn sweep<'a>(
             };
             // The first query finds the core's state still in the
             // accumulator; the rest start from the copy.
-            sweep_tile(scratch, query, &mut spans, start, width, window, i > 0);
+            sweep_tile(
+                scratch,
+                query,
+                &mut spans,
+                &mut bitmaps,
+                start,
+                width,
+                window,
+                i > 0,
+            );
             // The tile is complete and still in L1; its run maxima cost one
             // vectorised pass over 8 KiB here instead of a cold pass later.
             for (max, lane) in lane_max[start / 64..]
@@ -789,10 +811,17 @@ fn share_core(queries: &mut [Sweep<'_>]) -> usize {
 /// accumulator state instead of an empty one: from the copy in
 /// `scratch.core_acc` when `restore` is set, and otherwise from `scratch.acc`
 /// as [`sweep`] left it.
+///
+/// A blocked row's bitmap block is folded with the dense rows' tiles rather
+/// than counted posting by posting, so the planes' depth is set per tile.
+// The scratch, the query, two reusable buffers and the tile: all needed, and
+// grouping them would only move the same list one level out.
+#[allow(clippy::too_many_arguments)]
 fn sweep_tile<'a>(
     scratch: &mut Scratch,
     query: &mut Sweep<'a>,
     spans: &mut Vec<(&'a [u8], usize)>,
+    bitmaps: &mut Vec<Row<'a>>,
     start: usize,
     width: usize,
     window: &mut [u16; TILE],
@@ -800,10 +829,9 @@ fn sweep_tile<'a>(
 ) {
     let (dense, rest) = query.rows.split_at(query.dense);
     let (blocked, plain) = rest.split_at(query.blocked);
-    let depth = query.depth;
     let lanes = width.div_ceil(64);
 
-    if depth > 0 {
+    if !dense.is_empty() {
         if query.core == 0 {
             scratch.occupied.fill(0);
         } else if restore {
@@ -818,6 +846,38 @@ fn sweep_tile<'a>(
         }
         fold_dense(scratch, &dense[query.core..], start, lanes);
     }
+
+    // Blocked rows are read strictly in tile order, so their cursors are byte
+    // offsets that only ever move forward.
+    //
+    // Every row's block count is read first, in a pass of its own. Those loads
+    // are independent, so they overlap, and they pull each block's first line
+    // into L1 before it is copied. Offset blocks are then counted together, see
+    // [`count_blocks`]; bitmap blocks are folded like dense tiles.
+    let (blocked_cursors, plain_cursors) = query.cursors.split_at_mut(blocked.len());
+    spans.clear();
+    bitmaps.clear();
+    for (row, cursor) in blocked.iter().zip(blocked_cursors.iter_mut()) {
+        let data = row.bytes();
+        let count = u16::from_le_bytes([data[*cursor], data[*cursor + 1]]);
+        let at = *cursor + 2;
+        if count == BITMAP_BLOCK {
+            *cursor = at + TILE_BYTES;
+            bitmaps.push(Row::tile_bitmap(&data[at..*cursor]));
+        } else {
+            *cursor = at + usize::from(count) * 2;
+            spans.push((&data[at..], usize::from(count) * 2));
+        }
+    }
+    if !bitmaps.is_empty() {
+        if dense.is_empty() {
+            scratch.occupied.fill(0);
+        }
+        fold_dense(scratch, bitmaps, 0, lanes);
+    }
+
+    let depth = depth_for(dense.len() + bitmaps.len());
+    debug_assert!(depth <= PLANE_CAP);
     let Scratch {
         planes,
         acc,
@@ -855,9 +915,9 @@ fn sweep_tile<'a>(
         }
         // A byte-wide transpose carries eight planes, so a count above
         // 255 has bits it cannot reach. That needs more than 255 dense
-        // rows in one query's vocabulary -- around 190 is typical -- so
-        // the planes above eight keep the old set-bit scatter. It stays
-        // exact: the transpose has already written those bits as zero.
+        // rows and bitmap blocks in one tile -- around 190 is typical --
+        // so the planes above eight keep the old set-bit scatter. It
+        // stays exact: the transpose has already written those bits as zero.
         if depth > 8 {
             for lane in 0..lanes {
                 let base = lane * 64;
@@ -876,37 +936,11 @@ fn sweep_tile<'a>(
             }
         }
     } else {
-        // An all-sparse vocabulary assigns nothing, so it still needs a
+        // An all-sparse tile assigns nothing, so it still needs a
         // zeroed window to increment into.
         counts.fill(0);
     }
 
-    // Blocked rows are read strictly in tile order -- that is the
-    // whole point of the layout -- so their cursors are byte offsets
-    // that only ever move forward, and nothing is compared per posting.
-    //
-    // Every row's block length is read first, in a pass of its own.
-    // Those loads are independent of each other, so they overlap
-    // instead of each one waiting behind the previous row's postings;
-    // they also pull each block's first line into L1 before it is
-    // copied. The blocks are then counted together, see [`count_blocks`].
-    // The pass used to touch each block's last byte as well, to put a
-    // block's second line in flight early; the copies now read every
-    // line straight after, and the touch measured 3.5% slower.
-    let (blocked_cursors, plain_cursors) = query.cursors.split_at_mut(blocked.len());
-    spans.clear();
-    spans.extend(
-        blocked
-            .iter()
-            .zip(blocked_cursors.iter_mut())
-            .map(|(row, cursor)| {
-                let data = row.bytes();
-                let block = u16::from_le_bytes([data[*cursor], data[*cursor + 1]]) as usize;
-                let at = *cursor + 2;
-                *cursor = at + block * 2;
-                (&data[at..], block * 2)
-            }),
-    );
     match staging {
         Staging::Short => count_blocks::<64, 64>(spans, stream, window),
         Staging::All => count_blocks::<128, { STREAM / 2 }>(spans, stream, window),
@@ -935,8 +969,8 @@ impl Default for Workspace {
             batch: Vec::new(),
             present: Box::new([0; WORDS / 64]),
             prefix: Box::new([0; WORDS / 64]),
-            matrix: Vec::new(),
-            candidate_planes: Vec::new(),
+            matrix: bits::Lines::default(),
+            candidate_planes: bits::Lines::default(),
             valid: Vec::new(),
             counts: Vec::new(),
             histogram: Vec::new(),
@@ -1224,11 +1258,11 @@ impl Workspace {
         debug_assert!(self.depth <= PLANE_CAP);
 
         let stride = bits::stride(self.candidates.len().div_ceil(64).max(1));
-        self.matrix.clear();
-        self.matrix.resize(words.len() * stride, 0);
+        self.matrix.zeroed(words.len() * stride);
         for (position, &reference) in self.candidates.iter().enumerate() {
             let (lane, bit) = (position / 64, position % 64);
-            let (present, prefix, matrix) = (&self.present, &self.prefix, &mut self.matrix);
+            let (present, prefix) = (&self.present, &self.prefix);
+            let matrix: &mut [u64] = &mut self.matrix;
             index.visit_kmers(reference as usize, |word| {
                 let (block, offset) = (word as usize / 64, word % 64);
                 let bits = present[block];
@@ -1256,8 +1290,7 @@ impl Workspace {
         let stride = bits::stride(lanes);
         let depth = self.depth;
         let offsets: [usize; SAMPLE_SIZE] = std::array::from_fn(|i| sample[i] as usize * stride);
-        self.candidate_planes
-            .resize(bits::WEIGHTED_PLANES * stride, 0);
+        self.candidate_planes.grow(bits::WEIGHTED_PLANES * stride);
         if depth > bits::PLANES {
             let shifts: [u8; SAMPLE_SIZE] =
                 std::array::from_fn(|i| self.shifts[sample[i] as usize]);

@@ -4,7 +4,8 @@
 //! for the x86-64-v3 floor. What lives here is what the floor cannot give:
 //! code whose plain form stays scalar (the BLAKE3 lanes), and builds of
 //! portable code for instructions beyond the floor (the AVX-512 counting
-//! network). docs/Optimization_round_6.md §2.6-2.7 has the evidence for both.
+//! network and dense folds). docs/Optimization_round_6.md §2.6-2.7 has the
+//! evidence.
 //!
 //! The rules every kernel here follows:
 //!
@@ -104,6 +105,35 @@ pub fn count_weighted(
     false
 }
 
+/// [`crate::rank`]'s dense folds on an AVX-512 host, with the
+/// [`crate::bits::Majority`] adder so each sum and carry is one ternary op.
+/// `false`, having done nothing, anywhere else.
+pub(crate) fn fold_dense(
+    tile: &mut [u64],
+    acc: &mut [u64],
+    occupied: &mut [u8],
+    carries: &mut [u64],
+    rows: &[crate::index::Row<'_>],
+    start: usize,
+    lanes: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if avx512() {
+        // SAFETY: `fold_dense_avx512` needs only AVX-512F and AVX-512VL, and
+        // the CPU was just found to support both.
+        #[expect(
+            unsafe_code,
+            reason = "calling an AVX-512 kernel after detecting AVX-512"
+        )]
+        unsafe {
+            x86::fold_dense_avx512(tile, acc, occupied, carries, rows, start, lanes)
+        };
+        return true;
+    }
+    let _ = (tile, acc, occupied, carries, rows, start, lanes);
+    false
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use crate::{
@@ -135,6 +165,20 @@ mod x86 {
         planes: &mut [u64],
     ) {
         bits::count_weighted_with::<Majority>(matrix, offsets, shifts, lanes, stride, planes);
+    }
+
+    /// The dense folds compiled for AVX-512; see [`count32_avx512`].
+    #[target_feature(enable = "avx512f,avx512vl")]
+    pub(super) fn fold_dense_avx512(
+        tile: &mut [u64],
+        acc: &mut [u64],
+        occupied: &mut [u8],
+        carries: &mut [u64],
+        rows: &[crate::index::Row<'_>],
+        start: usize,
+        lanes: usize,
+    ) {
+        crate::rank::fold_dense_with::<Majority>(tile, acc, occupied, carries, rows, start, lanes);
     }
 
     const IV: [u32; 8] = [

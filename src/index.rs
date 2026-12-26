@@ -1,4 +1,4 @@
-//! Immutable, memory-mapped `.stx` index (format 5). See docs/INDEX_FORMAT.md
+//! Immutable, memory-mapped `.stx` index (format 6). See docs/INDEX_FORMAT.md
 //! for the byte-level contract.
 use crate::{ALGORITHM_VERSION, K, TILE, WORDS, input, sequence, taxonomy::TreeBuilder};
 use anyhow::{Context, Result, ensure};
@@ -19,7 +19,59 @@ const NODE: usize = 24;
 /// descendants. Three u32 in the order a `protax` design row reads them.
 const NODE_STAT: usize = 12;
 const MAGIC: &[u8; 8] = b"SINTAXER";
-const FORMAT_VERSION: u32 = 5;
+const FORMAT_VERSION: u32 = 6;
+
+/// In place of a blocked row's tile count: a bitmap block follows, one bit per
+/// reference. A real count never takes this value.
+pub const BITMAP_BLOCK: u16 = u16::MAX;
+/// Bytes of a bitmap block's membership.
+pub const TILE_BYTES: usize = TILE / 8;
+/// Most postings a tile keeps as offsets: past this a bitmap is smaller.
+const OFFSETS_MAX: usize = TILE_BYTES / 2;
+
+/// One tile of a blocked row.
+enum Block<'a> {
+    /// Strictly increasing `u16` offsets from the tile's first reference.
+    Offsets(&'a [u8]),
+    /// [`TILE_BYTES`] of membership, least-significant bit first.
+    Bitmap(&'a [u8]),
+}
+
+impl Block<'_> {
+    /// Every offset the block holds, ascending.
+    fn for_each(&self, mut f: impl FnMut(usize)) {
+        match self {
+            Self::Offsets(offsets) => {
+                for local in offsets.chunks_exact(2) {
+                    f(u16::from_le_bytes([local[0], local[1]]) as usize);
+                }
+            }
+            Self::Bitmap(bits) => {
+                for (lane, word) in bits.chunks_exact(8).enumerate() {
+                    let mut bits = u64::from_le_bytes(word.try_into().unwrap());
+                    while bits != 0 {
+                        f(lane * 64 + bits.trailing_zeros() as usize);
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The block starting `at` bytes into a blocked row, and where the next one
+/// starts; `None` if the row ends first. The rank sweep reads counts inline.
+fn block_at(row: &[u8], at: usize) -> Option<(Block<'_>, usize)> {
+    let count = u16::from_le_bytes(row.get(at..at + 2)?.try_into().unwrap());
+    let body = at + 2;
+    if count == BITMAP_BLOCK {
+        let end = body + TILE_BYTES;
+        Some((Block::Bitmap(row.get(body..end)?), end))
+    } else {
+        let end = body + usize::from(count) * 2;
+        Some((Block::Offsets(row.get(body..end)?), end))
+    }
+}
 
 // Header slots for the v2 sequence sections, inside the range v1 reserved.
 const H_SEQ_DIR: usize = 160;
@@ -204,13 +256,9 @@ fn sweep_taxa(
             Some(Layout::Blocked) => {
                 let row = &map[offset..offset + length];
                 let (mut at, mut base) = (0usize, 0usize);
-                while at + 2 <= row.len() {
-                    let block = u16_at(row, at) as usize;
-                    at += 2;
-                    for local in row[at..at + block * 2].chunks_exact(2) {
-                        count(base + u16::from_le_bytes(local.try_into().unwrap()) as usize);
-                    }
-                    at += block * 2;
+                while let Some((block, next)) = block_at(row, at) {
+                    block.for_each(|local| count(base + local));
+                    at = next;
                     base += TILE;
                 }
             }
@@ -292,9 +340,11 @@ pub enum Layout {
     Postings,
     /// One bit per reference, `ceil(N/8)` bytes. Smallest for common words.
     Bitmap,
-    /// One `u16` count per tile followed by that tile's ids as `u16` offsets
-    /// from the tile start. Smallest in between, which on a production index is
-    /// most of the payload and nearly all of a query's vocabulary.
+    /// One block per tile: a `u16` count and that tile's ids as `u16` offsets
+    /// from the tile start, or, where that would be larger, [`BITMAP_BLOCK`]
+    /// and the tile's membership bits. Smallest in between, which on a
+    /// production index is most of the payload and nearly all of a query's
+    /// vocabulary.
     Blocked,
 }
 
@@ -308,6 +358,8 @@ impl Layout {
         }
     }
     /// Bytes a row of `count` postings occupies over `references` references.
+    /// For a blocked row, its size with offsets in every tile; [`row_lens`] is
+    /// the exact size.
     fn len(self, references: usize, count: usize) -> u64 {
         match self {
             Self::Postings => count as u64 * 4,
@@ -365,6 +417,16 @@ impl<'a> Row<'a> {
     pub fn bytes(&self) -> &'a [u8] {
         self.data
     }
+    /// A bitmap block seen as a one-tile bitmap row, so the rank sweep can fold
+    /// it with the dense rows. Its postings are not counted.
+    pub(crate) fn tile_bitmap(data: &'a [u8]) -> Self {
+        debug_assert_eq!(data.len(), TILE_BYTES);
+        Self {
+            data,
+            layout: Layout::Bitmap,
+            count: 0,
+        }
+    }
 }
 impl Row<'_> {
     fn id(&self, i: usize) -> usize {
@@ -420,16 +482,15 @@ impl Row<'_> {
             }
             Layout::Blocked => {
                 let (mut at, mut base) = (0, 0);
-                while at + 2 <= self.data.len() && base < end {
-                    let block = u16_at(self.data, at) as usize;
-                    at += 2;
-                    for local in self.data[at..at + block * 2].chunks_exact(2) {
-                        let id = base + u16::from_le_bytes(local.try_into().unwrap()) as usize;
-                        if id >= start && id < end {
-                            f(id);
+                while base < end
+                    && let Some((block, next)) = block_at(self.data, at)
+                {
+                    block.for_each(|local| {
+                        if (start..end).contains(&(base + local)) {
+                            f(base + local);
                         }
-                    }
-                    at += block * 2;
+                    });
+                    at = next;
                     base += TILE;
                 }
             }
@@ -574,14 +635,20 @@ impl Row<'_> {
         match self.layout {
             Layout::Bitmap => self.dense_tile(start, out),
             Layout::Blocked => {
-                out.fill(0);
-                let block = u16_at(self.data, *cursor) as usize;
-                let at = *cursor + 2;
-                for local in self.data[at..at + block * 2].chunks_exact(2) {
-                    let local = u16::from_le_bytes([local[0], local[1]]) as usize;
-                    out[local / 64] |= 1 << (local % 64);
+                let (block, next) = block_at(self.data, *cursor).expect("validated row");
+                match block {
+                    Block::Bitmap(bits) => {
+                        debug_assert!(out.len() <= TILE / 64);
+                        for (slot, word) in out.iter_mut().zip(bits.chunks_exact(8)) {
+                            *slot = u64::from_le_bytes(word.try_into().unwrap());
+                        }
+                    }
+                    Block::Offsets(_) => {
+                        out.fill(0);
+                        block.for_each(|local| out[local / 64] |= 1 << (local % 64));
+                    }
                 }
-                *cursor = at + block * 2;
+                *cursor = next;
             }
             Layout::Postings => {
                 out.fill(0);
@@ -608,8 +675,7 @@ impl Row<'_> {
         match self.layout {
             Layout::Bitmap => {}
             Layout::Blocked => {
-                let block = u16_at(self.data, *cursor) as usize;
-                *cursor += 2 + block * 2;
+                *cursor = block_at(self.data, *cursor).expect("validated row").1;
             }
             Layout::Postings => {
                 let end = start + TILE;
@@ -750,10 +816,16 @@ impl Index {
                 count <= references as u64 && layout.is_some(),
                 "invalid directory entry {w}"
             );
-            let expected = layout
-                .expect("checked above")
-                .len(references, count as usize);
-            ensure!(off == next && len == expected, "invalid row layout {w}");
+            let layout = layout.expect("checked above");
+            let expected = layout.len(references, count as usize);
+            // Bitmap blocks make a blocked row's length depend on its tiles,
+            // so only bounds are checked here; the first touch walks the
+            // blocks and checks that they fill the row.
+            let fits = match layout {
+                Layout::Blocked => (2 * references.div_ceil(TILE) as u64..=expected).contains(&len),
+                _ => len == expected,
+            };
+            ensure!(off == next && fits, "invalid row layout {w}");
             next = off.checked_add(len).context("row offset overflow")?;
             ensure!(next <= map.len() as u64, "row {w} extends beyond file");
         }
@@ -877,34 +949,48 @@ impl Index {
                 // than a comparison and a branch per posting: a row's first
                 // touch validates every posting it holds, and on a short
                 // EUKARYOME run the per-posting form was a seventh of all
-                // cycles.
+                // cycles. Bits of a bitmap block from `limit` on, in the short
+                // final tile, must be clear.
                 Layout::Blocked => {
                     let tiles = self.references.div_ceil(TILE);
                     let (mut at, mut total) = (0usize, 0usize);
                     for tile in 0..tiles {
-                        ensure!(at + 2 <= row.data.len(), "truncated block for word {word}");
-                        let block = u16_at(row.data, at) as usize;
-                        at += 2;
-                        ensure!(
-                            at + block * 2 <= row.data.len(),
-                            "truncated block for word {word}"
-                        );
-                        let (postings, _) = row.data[at..at + block * 2].as_chunks::<2>();
-                        if let Some(last) = postings.last() {
-                            let increasing = postings
-                                .iter()
-                                .zip(&postings[1..])
-                                .fold(true, |ok, (a, b)| {
-                                    ok & (u16::from_le_bytes(*a) < u16::from_le_bytes(*b))
-                                });
-                            let limit = TILE.min(self.references - tile * TILE);
-                            ensure!(
-                                increasing && usize::from(u16::from_le_bytes(*last)) < limit,
-                                "invalid posting for word {word}"
-                            );
+                        let (block, next) = block_at(row.data, at)
+                            .with_context(|| format!("truncated block for word {word}"))?;
+                        let limit = TILE.min(self.references - tile * TILE);
+                        match block {
+                            Block::Offsets(offsets) => {
+                                let (postings, _) = offsets.as_chunks::<2>();
+                                if let Some(last) = postings.last() {
+                                    let increasing = postings.iter().zip(&postings[1..]).fold(
+                                        true,
+                                        |ok, (a, b)| {
+                                            ok & (u16::from_le_bytes(*a) < u16::from_le_bytes(*b))
+                                        },
+                                    );
+                                    ensure!(
+                                        increasing
+                                            && usize::from(u16::from_le_bytes(*last)) < limit,
+                                        "invalid posting for word {word}"
+                                    );
+                                }
+                                total += postings.len();
+                            }
+                            Block::Bitmap(bits) => {
+                                if limit < TILE {
+                                    let (byte, bit) = (limit / 8, limit % 8);
+                                    ensure!(
+                                        bits[byte] >> bit == 0
+                                            && bits[byte + 1..].iter().all(|&b| b == 0),
+                                        "invalid posting for word {word}"
+                                    );
+                                }
+                                let ones: usize =
+                                    bits.iter().map(|b| b.count_ones() as usize).sum();
+                                total += ones;
+                            }
                         }
-                        at += block * 2;
-                        total += block;
+                        at = next;
                     }
                     ensure!(
                         at == row.data.len() && total == row.count,
@@ -1302,6 +1388,34 @@ fn pack_sequence(seq: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Every row's payload length. A blocked row's follows from `tile_counts`
+/// (offsets up to [`OFFSETS_MAX`] postings in a tile, a bitmap block past it);
+/// the other layouts' follow from `counts` alone.
+fn row_lens(tile_counts: &[Vec<u16>], layouts: &[Layout], n: usize, counts: &[u32]) -> Vec<u64> {
+    let mut lens: Vec<u64> = layouts
+        .iter()
+        .zip(counts)
+        .map(|(layout, &count)| match layout {
+            Layout::Blocked => 0,
+            _ => layout.len(n, count as usize),
+        })
+        .collect();
+    for tile in tile_counts {
+        for ((len, layout), &count) in lens.iter_mut().zip(layouts).zip(tile) {
+            if *layout == Layout::Blocked {
+                let count = usize::from(count);
+                let block = if count > OFFSETS_MAX {
+                    TILE_BYTES
+                } else {
+                    2 * count
+                };
+                *len += 2 + block as u64;
+            }
+        }
+    }
+    lens
+}
+
 pub fn build(reference: &Path, output: &Path) -> Result<()> {
     let parent = output
         .parent()
@@ -1318,6 +1432,9 @@ pub fn build(reference: &Path, output: &Path) -> Result<()> {
         ));
     }
     let mut counts = vec![0u32; WORDS];
+    // Postings of each word in each tile, tile-major: decides which tiles of a
+    // blocked row are bitmap blocks, and so its length, before layout.
+    let mut tile_counts: Vec<Vec<u16>> = Vec::new();
     let (mut unknown_bases, mut unknown_records) = (0usize, 0usize);
     // Packed reference sequences are staged to disk alongside the incidence
     // buckets so the builder never holds the whole database in memory.
@@ -1351,8 +1468,13 @@ pub fn build(reference: &Path, output: &Path) -> Result<()> {
         source.update(label.as_bytes());
         source.update(&(seq.len() as u64).to_le_bytes());
         source.update(&seq);
+        let tile = id as usize / TILE;
+        if tile == tile_counts.len() {
+            tile_counts.push(vec![0; WORDS]);
+        }
         for word in words {
             counts[word as usize] += 1;
+            tile_counts[tile][word as usize] += 1;
             let bucket = &mut buckets[word as usize / 256];
             bucket.write_all(&word.to_le_bytes())?;
             bucket.write_all(&id.to_le_bytes())?;
@@ -1386,14 +1508,15 @@ pub fn build(reference: &Path, output: &Path) -> Result<()> {
     let node_stats_offset = align64(vocab_offset + n as u64 * 2);
     let payload = align64(node_stats_offset + tree.nodes.len() as u64 * NODE_STAT as u64);
     let mut offsets = vec![0u64; WORDS];
-    let mut layouts = vec![Layout::Postings; WORDS];
+    let layouts: Vec<Layout> = counts
+        .iter()
+        .map(|&count| Layout::best(n, count as usize))
+        .collect();
+    let lens = row_lens(&tile_counts, &layouts, n, &counts);
     let mut total = payload;
     for w in 0..WORDS {
         offsets[w] = total;
-        layouts[w] = Layout::best(n, counts[w] as usize);
-        total = total
-            .checked_add(layouts[w].len(n, counts[w] as usize))
-            .context("index too large")?;
+        total = total.checked_add(lens[w]).context("index too large")?;
     }
     let mut out = tempfile::NamedTempFile::new_in(parent)?;
     out.as_file_mut().set_len(total)?;
@@ -1426,7 +1549,7 @@ pub fn build(reference: &Path, output: &Path) -> Result<()> {
     for w in 0..WORDS {
         let p = HEADER + w * ENTRY;
         put64(&mut map, p, offsets[w]);
-        put64(&mut map, p + 8, layouts[w].len(n, counts[w] as usize));
+        put64(&mut map, p + 8, lens[w]);
         put32(&mut map, p + 16, counts[w]);
         map[p + 20] = layouts[w].code();
     }
@@ -1476,8 +1599,10 @@ pub fn build(reference: &Path, output: &Path) -> Result<()> {
     // counting pass first: the file is zero-filled, empty tiles therefore
     // already carry a zero count, and because a word's postings arrive in
     // ascending reference order the position of the next one is always known.
-    // `cursors` is the byte offset of the next id, `blocks` the offset of the
-    // count belonging to the tile being filled, and `tiles` that tile's index.
+    // `cursors` is the byte offset of the next id (past a bitmap block, the
+    // next block), `blocks` the offset of the count of the tile being filled,
+    // and `tiles` that tile's index. `tile_counts` already settled which tiles
+    // are bitmap blocks.
     let mut cursors = offsets.clone();
     let mut blocks = vec![0u64; WORDS];
     let mut tiles = vec![usize::MAX; WORDS];
@@ -1498,7 +1623,8 @@ pub fn build(reference: &Path, output: &Path) -> Result<()> {
                     cursors[w] += 4;
                 }
                 Layout::Blocked => {
-                    let tile = id / TILE;
+                    let (tile, local) = (id / TILE, id % TILE);
+                    let bitmap = usize::from(tile_counts[tile][w]) > OFFSETS_MAX;
                     if tiles[w] != tile {
                         // Skip the count slots of the tiles in between, which
                         // are empty and already zero.
@@ -1506,12 +1632,20 @@ pub fn build(reference: &Path, output: &Path) -> Result<()> {
                         blocks[w] = cursors[w] + skipped as u64 * 2;
                         cursors[w] = blocks[w] + 2;
                         tiles[w] = tile;
+                        if bitmap {
+                            put16(&mut map, blocks[w] as usize, BITMAP_BLOCK);
+                            cursors[w] += TILE_BYTES as u64;
+                        }
                     }
-                    put16(&mut map, cursors[w] as usize, (id % TILE) as u16);
-                    cursors[w] += 2;
-                    let at = blocks[w] as usize;
-                    let filled = u16_at(&map, at) + 1;
-                    put16(&mut map, at, filled);
+                    if bitmap {
+                        map[blocks[w] as usize + 2 + local / 8] |= 1 << (local % 8);
+                    } else {
+                        put16(&mut map, cursors[w] as usize, local as u16);
+                        cursors[w] += 2;
+                        let at = blocks[w] as usize;
+                        let filled = u16_at(&map, at) + 1;
+                        put16(&mut map, at, filled);
+                    }
                 }
             }
         }

@@ -152,4 +152,3 @@ pub fn streams8(key: &blake3::Hash, strand: u8, role: u8, boots: [u32; 8]) -> [R
 const SEED_INPUT: usize = 16 + 32 + 2 + 4;
 /// BLAKE3's CHUNK_START | CHUNK_END | ROOT: a message of one block.
 const ONE_BLOCK_ROOT: u32 = 1 | 2 | 8;
-

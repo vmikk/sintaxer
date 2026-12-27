@@ -1,5 +1,19 @@
 
-## [0.15.0]
+## [0.16.0]
+
+### Added
+- `curate --threads` (`-t`) runs the survey pass on several workers, all cores by default. The survey, and so the curated output, is identical at any thread count; on a million-reference database the pass drops from about 21 s to 6 s.
+
+### Changed
+- Index format bumped to 6: a blocked row stores a tile with more than 256 postings as a bitmap instead of a list of offsets. Indexes are about 8.5% smaller on a 1.5M-reference database. Rebuild existing indexes; format 5 is rejected on open.
+- `curate` sketches records with one-permutation MinHash over aligned, densified bins (curation version 2) instead of a sliced bottom-32 sample. LSH bands now agree with probability `J^4` as documented, so `--select cover` and `--cover-bands` collapse near-duplicates more than before. Curated sets change, and survey caches and manifests from earlier releases are rejected.
+- Release builds align loops to 32 bytes (`.cargo/config.toml`), so hot-loop speed no longer depends on where unrelated code lands.
+
+### Performance
+- The rank sweep folds a blocked row's bitmap blocks together with the dense rows' tiles. About 4% fewer cycles at one thread on a million-reference database, and about 5% more reads per second at four and eight threads.
+- The rank sweep's dense folds use an AVX-512 kernel where available, chosen once at startup: about 2-3% fewer cycles.
+- Replicate and candidate buffers start on a cache line, so no vector load straddles two lines: 4-8% fewer cycles on several workloads.
+- Classification output is unchanged.
 
 ### Performance
 - Bootstrap seed hashing is batched eight-wide over AVX2, falling back to one BLAKE3 hash per seed where it isn't available.

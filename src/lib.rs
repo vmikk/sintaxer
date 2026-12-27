@@ -36,9 +36,9 @@ pub const CLASSIFIER_VERSION: u32 = 4;
 pub const K: usize = 8;
 /// References per tile, shared by the rank sweep and the index layout.
 ///
-/// The sweep sizes its counter planes by it, and format 5's blocked posting
-/// rows are cut on the same boundary so that a posting fits in a `u16` and the
-/// sweep's cursor never has to compare anything. Changing it changes the
+/// The sweep sizes its counter planes by it, and the index's blocked posting
+/// rows are cut on the same boundary so that a posting fits in a `u16` and a
+/// bitmap block is one tile of counter-plane lanes. Changing it changes the
 /// on-disk format.
 pub const TILE: usize = 4096;
 pub const WORDS: usize = 1 << (2 * K);
